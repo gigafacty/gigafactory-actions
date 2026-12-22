@@ -1,0 +1,117 @@
+name: "Vulnerability and malware check"
+description: >
+  Checks every pinned dependency in the repo against the vulnerability and
+  malware advisories known today: OSV-Scanner on every lockfile and govulncheck
+  on every Go module, both pinned. Any finding fails the step. The only
+  exceptions are the entries in the repo's osv-scanner.toml, each with an
+  ignoreUntil date and a reason. With post, it also sends its findings, or that
+  it could not run, to a Google Chat space.
+
+# Run it from the repo root after actions/checkout. The scripts beside this
+# file do the work; scripts/test_dependency_scan.py in gigafactory tests them.
+
+inputs:
+  post:
+    description: >
+      "true" to post to Google Chat when the scan finds something or cannot run,
+      as a daily run should: nobody watches its red check. A PR's red check is
+      its report, so a PR run leaves it "false".
+    required: false
+    default: "false"
+  gchat-webhook-url:
+    description: "The Google Chat space's incoming webhook; needed when post is true"
+    required: false
+    default: ""
+  name:
+    description: "The repo's name at the start of each Chat message, since a space may hear from several repos"
+    required: false
+    default: ${{ github.repository }}
+  trigger:
+    description: "What started the run, as the Chat message says it"
+    required: false
+    default: ${{ github.event_name }} run on ${{ github.ref_name }}
+  exclude:
+    description: >
+      Paths not to scan, one git glob pathspec a line (for example **/testdata/**):
+      code nothing installs or ships, or a manifest another lockfile pins
+    required: false
+    default: ""
+  private-go-prefix:
+    description: >
+      Go module path prefixes, one a line, that no public advisory database
+      covers; the scan lists those modules as not scanned
+    required: false
+    default: ""
+  go-version:
+    description: >
+      The Go that builds govulncheck. It must be at least as new as the newest
+      Go any dependency's source needs (golang.org/x/net has go1.27 files); each
+      module is then checked on the Go its own go.mod names.
+    required: false
+    default: "1.27.5"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check the Google Chat webhook is set
+      if: inputs.post == 'true'
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.gchat-webhook-url }}
+      run: '[ -n "$WEBHOOK_URL" ] || { echo "::error::post is true but gchat-webhook-url is empty: set the webhook secret"; exit 1; }'
+
+    # The cache holds every module's downloads and the toolchains the scan runs.
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache-dependency-path: "**/go.sum"
+        # A self-hosted runner keeps Go's caches on disk: GitHub's cache would only untar over them.
+        cache: ${{ runner.environment == 'github-hosted' }}
+
+    # The checksum database verifies the module, so the version pins it.
+    - name: Install govulncheck
+      shell: bash
+      run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0 && echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+
+    - name: Install OSV-Scanner
+      shell: bash
+      run: dirname "$("$GITHUB_ACTION_PATH/osv-scanner.sh")" >>"$GITHUB_PATH"
+
+    # Known-bad versions in throwaway repos must fail, so a scanner that has
+    # stopped finding things cannot pass as a clean scan.
+    - name: Check the scanners still find known-bad versions
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/dependency-scan-live-test.sh"'
+
+    - name: Scan every lockfile and Go module
+      shell: bash
+      env:
+        POST: ${{ inputs.post }}
+        NAME: ${{ inputs.name }}
+        TRIGGER: ${{ inputs.trigger }}
+        EXCLUDE: ${{ inputs.exclude }}
+        PRIVATE_GO_PREFIX: ${{ inputs.private-go-prefix }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        args=()
+        while IFS= read -r p; do [ -z "$p" ] || args+=(--exclude "$p"); done <<<"$EXCLUDE"
+        while IFS= read -r p; do [ -z "$p" ] || args+=(--private-go-prefix "$p"); done <<<"$PRIVATE_GO_PREFIX"
+        [ "$POST" != true ] || args+=(--gchat "$RUNNER_TEMP/gchat.json" --name "$NAME" --run-url "$RUN_URL" --trigger "$TRIGGER")
+        rm -f "$RUNNER_TEMP/gchat.json"
+        "$GITHUB_ACTION_PATH/dependency-scan.sh" "$RUNNER_TEMP/dependency-scan" ${args[@]+"${args[@]}"}
+
+    # A run that could not scan says so too.
+    - name: Post to Google Chat
+      if: failure() && inputs.post == 'true' && inputs.gchat-webhook-url != ''
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.gchat-webhook-url }}
+        NAME: ${{ inputs.name }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        message="$RUNNER_TEMP/gchat.json"
+        if [ ! -f "$message" ]; then
+          jq -n --arg name "$NAME" --arg run "$RUN_URL" \
+            '{text: "*\($name): Vulnerability and malware check could not run*\nIt failed before it had a result. <\($run)|See the run>"}' >"$message"
+        fi
+        curl -fsS -X POST -H 'Content-Type: application/json; charset=UTF-8' -d @"$message" "$WEBHOOK_URL"

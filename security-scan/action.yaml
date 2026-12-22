@@ -1,10 +1,8 @@
 name: "Security Scan"
-description: "Run dependency audit and secret scanning"
-
-inputs:
-  language:
-    description: "Programming language"
-    required: true
+description: >
+  Fails when the latest commit adds what looks like a committed secret. The
+  dependency check is the dependency-scan action, which the managed-project
+  pipeline runs as a job of its own.
 
 runs:
   using: "composite"
@@ -19,29 +17,4 @@ runs:
           echo "::error::Potential secrets in recent commit"
           echo "$secrets" | head -5
           exit 1
-        fi
-
-    - name: Audit Go dependencies
-      if: inputs.language == 'go'
-      shell: bash
-      run: |
-        go list -json -m all 2>/dev/null | go run golang.org/x/vuln/cmd/govulncheck@latest ./... 2>/dev/null || \
-          echo "::warning::govulncheck not available — skipping vulnerability scan"
-
-    - name: Audit Node dependencies
-      if: contains(fromJSON('["typescript","javascript"]'), inputs.language)
-      shell: bash
-      run: |
-        if [ -f "package-lock.json" ]; then
-          npm audit --production 2>/dev/null || echo "::warning::npm audit found vulnerabilities"
-        fi
-
-    - name: Audit Python dependencies
-      if: inputs.language == 'python'
-      shell: bash
-      run: |
-        if pip show pip-audit &>/dev/null 2>&1; then
-          pip-audit
-        else
-          echo "::warning::pip-audit not installed — skipping"
         fi

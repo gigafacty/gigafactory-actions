@@ -1,0 +1,133 @@
+# Vulnerability and malware check for Gigafactory-managed projects: every
+# pinned dependency against the advisories known today, failing on any finding
+# (the dependency-scan action). Exceptions live in the project's
+# osv-scanner.toml at its repo root, each with an ignoreUntil date and a reason.
+#
+# managed-project-pipeline.yaml calls it on each PR. A project also calls it
+# from a workflow of its own that runs daily, since a version nobody touched can
+# become known-bad overnight:
+#
+#   on:
+#     schedule:
+#       - cron: "30 3 * * *"
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#     id-token: write
+#   jobs:
+#     dependency-scan:
+#       uses: gigafacty/gigafactory-actions/.github/workflows/managed-project-dependency-scan.yaml@main
+#       secrets:
+#         DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL: ${{ secrets.DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL }}
+#
+# A schedule or workflow_dispatch run posts its findings, or that it could not
+# run, to that Google Chat space, and fails when the webhook is not set. A PR
+# run never posts: its red check is the report.
+#
+# The project's .gigafactory/project.yaml may hold a dependency_scan section,
+# the same for every run, at the file's top level (the scan refuses one nested
+# under another key):
+#
+#   dependency_scan:
+#     exclude:                  # git glob pathspecs never scanned
+#       - "**/testdata/**"
+#     private_go_prefix:        # Go modules no public advisory database has
+#       - github.com/example/sdk
+#     go_registry:              # a private Go registry the modules come from
+#       goproxy: https://<region>-go.pkg.dev/<project>/<repo>,https://proxy.golang.org,direct
+#       gonosumdb: github.com/example/*
+#       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#       service_account: <reader>@<project>.iam.gserviceaccount.com
+#
+# With go_registry, the job signs in to Google Cloud as that read-only account
+# (workload identity, so the caller grants id-token: write) and serves the
+# registry to go, since govulncheck loads every module. GOPRIVATE stays unset:
+# it would send go to git and past the registry.
+name: Managed Project Dependency Scan
+
+on:
+  workflow_call:
+    inputs:
+      project_config:
+        description: "Path to .gigafactory/project.yaml"
+        required: false
+        type: string
+        default: .gigafactory/project.yaml
+    secrets:
+      DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL:
+        description: "The Google Chat space's incoming webhook; needed on a schedule or workflow_dispatch run"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  scan:
+    name: Vulnerability and malware check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read the project's dependency_scan settings
+        id: config
+        env:
+          CONFIG: ${{ inputs.project_config }}
+        run: |
+          [ -f "$CONFIG" ] || { echo "::error::$CONFIG is missing"; exit 1; }
+          q() { yq -r "$1 // \"\"" "$CONFIG"; }
+          list() { yq -r "($1 // [])[]" "$CONFIG"; }
+          # Read only at the top level: one nested elsewhere would be ignored.
+          nested="$(yq -r '.. | select(tag == "!!map" and has("dependency_scan")) | path | join(".") | select(. != "")' "$CONFIG")"
+          [ -z "$nested" ] ||
+            { echo "::error::$CONFIG: dependency_scan is under $nested; it belongs at the top level"; exit 1; }
+          registry="$(q .dependency_scan.go_registry)"
+          if [ -n "$registry" ]; then
+            for key in goproxy gonosumdb workload_identity_provider service_account; do
+              [ -n "$(q ".dependency_scan.go_registry.$key")" ] ||
+                { echo "::error::$CONFIG: dependency_scan.go_registry needs $key"; exit 1; }
+            done
+          fi
+          {
+            echo "goproxy=$(q .dependency_scan.go_registry.goproxy)"
+            echo "gonosumdb=$(q .dependency_scan.go_registry.gonosumdb)"
+            echo "workload_identity_provider=$(q .dependency_scan.go_registry.workload_identity_provider)"
+            echo "service_account=$(q .dependency_scan.go_registry.service_account)"
+            echo "exclude<<END_OF_LIST"
+            list .dependency_scan.exclude
+            echo "END_OF_LIST"
+            echo "private_go_prefix<<END_OF_LIST"
+            list .dependency_scan.private_go_prefix
+            echo "END_OF_LIST"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Sign in to the private Go registry
+        id: auth
+        if: steps.config.outputs.workload_identity_provider != ''
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ steps.config.outputs.workload_identity_provider }}
+          service_account: ${{ steps.config.outputs.service_account }}
+          token_format: access_token
+
+      - name: Serve the private Go registry to go
+        if: steps.config.outputs.workload_identity_provider != ''
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          GOPROXY_LIST: ${{ steps.config.outputs.goproxy }}
+          GONOSUMDB_LIST: ${{ steps.config.outputs.gonosumdb }}
+        run: |
+          host="${GOPROXY_LIST%%,*}"; host="${host#https://}"; host="${host%%/*}"
+          umask 077
+          printf 'machine %s login oauth2accesstoken password %s\n' "$host" "$TOKEN" >>"$HOME/.netrc"
+          {
+            echo "GOPROXY=$GOPROXY_LIST"
+            echo "GONOSUMDB=$GONOSUMDB_LIST"
+          } >>"$GITHUB_ENV"
+
+      - uses: gigafacty/gigafactory-actions/dependency-scan@main
+        with:
+          exclude: ${{ steps.config.outputs.exclude }}
+          private-go-prefix: ${{ steps.config.outputs.private_go_prefix }}
+          post: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          gchat-webhook-url: ${{ secrets.DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL }}

@@ -7,7 +7,8 @@ Reusable GitHub Actions for projects managed by Gigafactory.
 | Action | Description |
 |--------|-------------|
 | `convention-validator` | Validate project conventions (manifest, file size, secrets, commit messages) |
-| `security-scan` | Dependency audit and secret scanning |
+| `security-scan` | Secrets committed in the latest commit |
+| `dependency-scan` | Every pinned dependency against today's vulnerability and malware advisories (OSV-Scanner and govulncheck, pinned); fails on any finding, exceptions in the repo's `osv-scanner.toml`; with `post`, reports to Google Chat |
 | `setup-stack` | Set up language runtime (Go, Node, Python) and install dependencies |
 | `lint` | Stack-aware linting (golangci-lint, eslint, ruff) |
 | `typecheck` | Stack-aware type checking (go vet, tsc, mypy) |
