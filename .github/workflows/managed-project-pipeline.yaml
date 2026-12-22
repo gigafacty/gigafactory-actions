@@ -153,6 +153,8 @@ jobs:
     needs: parse-config
     if: needs.parse-config.outputs.require_security == 'true'
     uses: gigafacty/gigafactory-actions/.github/workflows/managed-project-dependency-scan.yaml@main
+    with:
+      project_config: ${{ inputs.project_config }}
 
   # ── Deploy Staging ──────────────────────────────────────────────────────────
   deploy-staging:
