@@ -1,0 +1,44 @@
+# Vulnerability and malware check for Gigafactory-managed projects: every
+# pinned dependency against the advisories known today, failing on any finding
+# (the dependency-scan action). Exceptions live in the project's
+# osv-scanner.toml at its repo root, each with an ignoreUntil date and a reason.
+#
+# managed-project-pipeline.yaml calls it on each PR. A project also calls it
+# from a workflow of its own that runs daily, since a version nobody touched can
+# become known-bad overnight:
+#
+#   on:
+#     schedule:
+#       - cron: "30 3 * * *"
+#     workflow_dispatch:
+#   jobs:
+#     dependency-scan:
+#       uses: gigafacty/gigafactory-actions/.github/workflows/managed-project-dependency-scan.yaml@main
+#       secrets:
+#         DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL: ${{ secrets.DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL }}
+#
+# A schedule or workflow_dispatch run posts its findings, or that it could not
+# run, to that Google Chat space, and fails when the webhook is not set. A PR
+# run never posts: its red check is the report.
+name: Managed Project Dependency Scan
+
+on:
+  workflow_call:
+    secrets:
+      DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL:
+        description: "The Google Chat space's incoming webhook; needed on a schedule or workflow_dispatch run"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Vulnerability and malware check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gigafacty/gigafactory-actions/dependency-scan@main
+        with:
+          post: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          gchat-webhook-url: ${{ secrets.DEPENDENCY_SCAN_GCHAT_WEBHOOK_URL }}
